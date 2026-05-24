@@ -1,0 +1,132 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master, develop ]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Show project files
+        run: |
+          set -e
+          pwd
+          ls -la
+          xcodebuild -version
+          xcodebuild -list -project AltStore.xcodeproj
+
+      - name: Restore missing dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p Dependencies
+          clone_or_update() {
+            local url="$1"
+            local dir="$2"
+            local branch="${3:-}"
+            if [ ! -d "$dir/.git" ]; then
+              rm -rf "$dir"
+              if [ -n "$branch" ]; then
+                git clone --depth 1 --branch "$branch" "$url" "$dir"
+              else
+                git clone --depth 1 "$url" "$dir"
+              fi
+            fi
+          }
+          clone_or_update https://github.com/rileytestut/Roxas.git Dependencies/Roxas
+          clone_or_update https://github.com/SideStore/libimobiledevice.git Dependencies/libimobiledevice
+          clone_or_update https://github.com/libimobiledevice/libusbmuxd.git Dependencies/libusbmuxd
+          clone_or_update https://github.com/SideStore/libplist.git Dependencies/libplist
+          clone_or_update https://github.com/chockenberry/MarkdownAttributedString.git Dependencies/MarkdownAttributedString
+          clone_or_update https://github.com/libimobiledevice/libimobiledevice-glue.git Dependencies/libimobiledevice-glue
+          clone_or_update https://github.com/SideStore/minimuxer.git Dependencies/minimuxer master
+          clone_or_update https://github.com/SideStore/em_proxy.git Dependencies/em_proxy master
+          clone_or_update https://github.com/SideStore/apps-v2.json.git Dependencies/apps-v2.json main
+          clone_or_update https://github.com/SideStore/AltSign.git Dependencies/AltSign master
+
+      - name: Install tools
+        run: |
+          set -e
+          brew update
+          brew install ldid || true
+
+      - name: Build app without signing
+        run: |
+          set -euo pipefail
+          DERIVED="$PWD/build/DerivedData"
+          ARCHIVE="$PWD/build/SideStore.xcarchive"
+          mkdir -p build
+
+          SCHEME="SideStore"
+          if xcodebuild -list -project AltStore.xcodeproj | grep -q "SideStore - Release"; then
+            SCHEME="SideStore - Release"
+          fi
+          echo "Using scheme: $SCHEME"
+
+          xcodebuild \
+            -project AltStore.xcodeproj \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED" \
+            -archivePath "$ARCHIVE" \
+            clean archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            COMPILER_INDEX_STORE_ENABLE=NO | tee build/xcodebuild.log
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=""
+          if [ -d "build/SideStore.xcarchive/Products/Applications" ]; then
+            APP=$(find build/SideStore.xcarchive/Products/Applications -maxdepth 1 -name '*.app' -type d | head -n 1)
+          fi
+          if [ -z "$APP" ]; then
+            APP=$(find build/DerivedData -path '*/Release-iphoneos/*.app' -type d | head -n 1)
+          fi
+          if [ -z "$APP" ] || [ ! -d "$APP" ]; then
+            echo "No .app found"
+            find build -maxdepth 6 -type d -name '*.app' -print
+            exit 1
+          fi
+          echo "App found: $APP"
+          rm -rf Payload SideStore.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "Payload/$(basename "$APP")/Info.plist"
+          zip -qry SideStore-unsigned.ipa Payload
+          ls -lh SideStore-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-unsigned-ipa
+          path: SideStore-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload build log if failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
